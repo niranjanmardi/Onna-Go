@@ -35,6 +35,14 @@ def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="User account is deactivated.",
         )
+    user_tv = user.token_version or 0
+    token_tv = payload.get("tv")
+    if (token_tv is not None and token_tv != user_tv) or (user_tv > 0 and token_tv is None):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session is no longer valid. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     return user
 
 def get_optional_current_user(
@@ -48,6 +56,12 @@ def get_optional_current_user(
         return None
     user_id = payload["sub"]
     user = db.query(User).filter(User.id == user_id, User.is_active == True).first()
+    if not user:
+        return None
+    user_tv = user.token_version or 0
+    token_tv = payload.get("tv")
+    if (token_tv is not None and token_tv != user_tv) or (user_tv > 0 and token_tv is None):
+        return None
     return user
 
 def require_trip_membership(

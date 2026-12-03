@@ -7,7 +7,8 @@ import { Loader2 } from 'lucide-react';
 export const ForgotPasswordPage: React.FC = () => {
   const navigate = useNavigate();
   const [email, setEmail] = useState('');
-  const [devToken, setDevToken] = useState<string | null>(null);
+  const [resetRequested, setResetRequested] = useState(false);
+  const [resetToken, setResetToken] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [success, setSuccess] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -16,20 +17,17 @@ export const ForgotPasswordPage: React.FC = () => {
   const handleRequestToken = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setSuccess(null);
     setLoading(true);
     try {
-      const res = await api.post<{ message: string; dev_reset_token?: string }>(
+      const res = await api.post<{ message: string }>(
         '/auth/password-reset-request',
         { email }
       );
-      if (res.dev_reset_token) {
-        setDevToken(res.dev_reset_token);
-        setSuccess('Reset token generated. Enter your new password below.');
-      } else {
-        setSuccess(res.message);
-      }
+      setResetRequested(true);
+      setSuccess(res.message);
     } catch (err: any) {
-      setError(err.message || 'Error requesting reset.');
+      setError(err.message || 'Password recovery is currently unavailable.');
     } finally {
       setLoading(false);
     }
@@ -37,12 +35,15 @@ export const ForgotPasswordPage: React.FC = () => {
 
   const handleConfirmReset = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!devToken) return;
+    if (!resetToken.trim()) {
+      setError('Please enter the reset code sent to your email.');
+      return;
+    }
     setError(null);
     setLoading(true);
     try {
       const res = await api.post<{ message: string }>('/auth/password-reset-confirm', {
-        token: devToken,
+        token: resetToken.trim(),
         new_password: newPassword,
       });
       setSuccess(res.message);
@@ -87,7 +88,7 @@ export const ForgotPasswordPage: React.FC = () => {
           </div>
         )}
 
-        {!devToken ? (
+        {!resetRequested ? (
           <form className="space-y-4" onSubmit={handleRequestToken} noValidate>
             <div>
               <label
@@ -120,6 +121,24 @@ export const ForgotPasswordPage: React.FC = () => {
           </form>
         ) : (
           <form className="space-y-4" onSubmit={handleConfirmReset} noValidate>
+            <div>
+              <label
+                htmlFor="reset-token"
+                className="block text-xs font-semibold text-zinc-200 mb-1.5"
+              >
+                Reset code from email
+              </label>
+              <input
+                id="reset-token"
+                type="text"
+                required
+                value={resetToken}
+                onChange={(e) => setResetToken(e.target.value)}
+                placeholder="Paste reset code"
+                className="glass-input w-full px-3.5 text-sm"
+              />
+            </div>
+
             <div>
               <label
                 htmlFor="new-password"

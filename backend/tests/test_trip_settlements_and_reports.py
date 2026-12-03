@@ -197,11 +197,15 @@ def test_member_expenses_settlement_and_reports_workflow():
     assert pdf_res.headers["content-type"] == "application/pdf"
     assert pdf_res.content.startswith(b"%PDF-")
 
-    # Trip PDF Export via Query Param Token (browser direct link support)
-    pdf_token_res = client.get(f"/api/v1/reports/trip/{trip_id}/export/pdf?token={m1_token}")
-    assert pdf_token_res.status_code == 200
-    assert pdf_token_res.headers["content-type"] == "application/pdf"
-    assert pdf_token_res.content.startswith(b"%PDF-")
+    # Query-string token authentication is disabled for security; Bearer header must be used.
+    cookieless = TestClient(app)
+    rejected_pdf = cookieless.get(f"/api/v1/reports/trip/{trip_id}/export/pdf?token={m1_token}")
+    assert rejected_pdf.status_code == 401
+
+    pdf_res = cookieless.get(f"/api/v1/reports/trip/{trip_id}/export/pdf", headers=m1_headers)
+    assert pdf_res.status_code == 200
+    assert pdf_res.headers["content-type"] == "application/pdf"
+    assert pdf_res.content.startswith(b"%PDF-")
 
     # Trip CSV Export
     csv_res = client.get(f"/api/v1/reports/trip/{trip_id}/export/csv", headers=m1_headers)
@@ -211,7 +215,10 @@ def test_member_expenses_settlement_and_reports_workflow():
     assert b"Food" in csv_res.content
 
     # Overall History PDF Export
-    hist_pdf_res = client.get(f"/api/v1/reports/history/export/pdf?token={m1_token}")
+    rejected_hist_pdf = cookieless.get(f"/api/v1/reports/history/export/pdf?token={m1_token}")
+    assert rejected_hist_pdf.status_code == 401
+
+    hist_pdf_res = cookieless.get("/api/v1/reports/history/export/pdf", headers=m1_headers)
     assert hist_pdf_res.status_code == 200
     assert hist_pdf_res.headers["content-type"] == "application/pdf"
     assert hist_pdf_res.content.startswith(b"%PDF-")

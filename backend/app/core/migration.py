@@ -41,6 +41,9 @@ def run_migrations():
         if "upi_id" not in user_cols:
             logger.info("Adding 'upi_id' column to 'users' table...")
             conn.execute(text("ALTER TABLE users ADD COLUMN upi_id VARCHAR(100)"))
+        if "token_version" not in user_cols:
+            logger.info("Adding 'token_version' column to 'users' table...")
+            conn.execute(text("ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 0"))
 
         # Populate usernames for existing users where username is NULL
         result = conn.execute(text("SELECT id, email, full_name, username FROM users"))
@@ -378,6 +381,24 @@ def run_migrations():
             CREATE UNIQUE INDEX IF NOT EXISTS idx_user_blocks_unique 
             ON user_blocks(blocker_id, blocked_id)
         """))
+
+        # 18. Create 'password_reset_tokens' table if not exists
+        conn.execute(text(f"""
+            CREATE TABLE IF NOT EXISTS password_reset_tokens (
+                id VARCHAR(36) PRIMARY KEY,
+                user_id VARCHAR(36) NOT NULL,
+                token_hash VARCHAR(64) NOT NULL,
+                expires_at {ts_bare} NOT NULL,
+                used_at {ts_bare},
+                created_at {ts_default},
+                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        """))
+        conn.execute(text("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_password_reset_tokens_hash
+            ON password_reset_tokens(token_hash)
+        """))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_user ON password_reset_tokens(user_id)"))
 
     logger.info("Schema migrations successfully verified.")
 

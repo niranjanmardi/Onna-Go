@@ -1,7 +1,9 @@
 import os
 import re
 import uuid
-from datetime import timedelta
+import smtplib
+from email.message import EmailMessage
+from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, status, Response, Request, UploadFile, File, Query
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
@@ -10,13 +12,20 @@ from sqlalchemy.exc import IntegrityError
 
 from backend.app.core.config import settings
 from backend.app.core.database import get_db
+from backend.app.core.rate_limit import enforce_rate_limit
+from backend.app.core.upload_security import (
+    ALLOWED_IMAGE_EXTENSIONS,
+    resolve_safe_storage_path,
+    validate_file_magic_bytes,
+)
 from backend.app.core.security import (
     get_password_hash,
     verify_password,
     create_access_token,
-    decode_access_token
+    generate_reset_token,
+    hash_reset_token,
 )
-from backend.app.models.models import User, Notification
+from backend.app.models.models import User, Notification, PasswordResetToken, utc_now
 from backend.app.schemas.schemas import (
     UserRegister,
     UserLogin,
@@ -33,24 +42,30 @@ from backend.app.api.v1.deps import get_current_user
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
-ALLOWED_AVATAR_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+ALLOWED_AVATAR_EXTENSIONS = ALLOWED_IMAGE_EXTENSIONS
 USERNAME_REGEX = re.compile(r"^[a-zA-Z0-9_]{3,20}$")
 EMAIL_REGEX = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 def validate_image_bytes(content: bytes, ext: str) -> bool:
-    """
-    Validates file magic bytes to verify legitimate image formats.
-    Prevents disguised payloads or malicious file uploads.
-    """
-    if len(content) < 12:
-        return False
-    if ext in (".jpg", ".jpeg"):
-        return content.startswith(b"\xff\xd8\xff")
-    elif ext == ".png":
-        return content.startswith(b"\x89PNG\r\n\x1a\n")
-    elif ext == ".webp":
-        return content[:4] == b"RIFF" and content[8:12] == b"WEBP"
-    return False
+    """Validates file magic bytes to verify legitimate image formats."""
+    return validate_file_magic_bytes(content, ext)
+
+def send_password_reset_email(recipient_email: str, reset_token: str) -> None:
+    """Dispatches a password reset email via configured SMTP settings."""
+    msg = EmailMessage()
+    msg["Subject"] = "ONNA-GO Password Reset Instructions"
+    msg["From"] = settings.SMTP_FROM
+    msg["To"] = recipient_email
+    msg.set_content(
+        "You requested a password reset for your ONNA-GO account.\n\n"
+        f"Use this one-time reset code within 15 minutes:\n{reset_token}\n\n"
+        "If you did not request this, you can safely ignore this message."
+    )
+    with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=10) as server:
+        server.starttls()
+        if settings.SMTP_USER and settings.SMTP_PASSWORD:
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+        server.send_message(msg)
 
 def set_auth_cookie(response: Response, token: str):
     response.set_cookie(
@@ -71,7 +86,12 @@ def clear_auth_cookie(response: Response):
     )
 
 @router.get("/check-username", response_model=UsernameCheckResponse)
-def check_username(username: str = Query(..., min_length=1, max_length=50), db: Session = Depends(get_db)):
+def check_username(
+    request: Request,
+    username: str = Query(..., min_length=1, max_length=50),
+    db: Session = Depends(get_db)
+):
+    enforce_rate_limit(request, "check_username", max_requests=30, window_seconds=60)
     """
     Real-time username availability check endpoint.
     Enforces format rules: 3-20 chars, alphanumeric + underscore.
@@ -100,7 +120,12 @@ def check_username(username: str = Query(..., min_length=1, max_length=50), db: 
     )
 
 @router.get("/check-email")
-def check_email(email: str = Query(..., min_length=3, max_length=255), db: Session = Depends(get_db)):
+def check_email(
+    request: Request,
+    email: str = Query(..., min_length=3, max_length=255),
+    db: Session = Depends(get_db)
+):
+    enforce_rate_limit(request, "check_email", max_requests=30, window_seconds=60)
     """
     Real-time email availability check endpoint.
     Normalizes email (trim + lowercase) and performs case-insensitive uniqueness check.
@@ -128,7 +153,13 @@ def check_email(email: str = Query(..., min_length=3, max_length=255), db: Sessi
     }
 
 @router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
-def register(user_in: UserRegister, response: Response, db: Session = Depends(get_db)):
+def register(
+    request: Request,
+    user_in: UserRegister,
+    response: Response,
+    db: Session = Depends(get_db)
+):
+    enforce_rate_limit(request, "register", max_requests=10, window_seconds=60)
     # 1. Determine and validate username
     if user_in.username:
         clean_username = user_in.username.strip().lower()
@@ -208,7 +239,7 @@ def register(user_in: UserRegister, response: Response, db: Session = Depends(ge
             detail="Registration could not be completed due to a temporary storage issue. Please try again."
         )
     
-    token = create_access_token(user.id)
+    token = create_access_token(user.id, token_version=user.token_version or 0)
     set_auth_cookie(response, token)
     
     return TokenResponse(
@@ -218,8 +249,15 @@ def register(user_in: UserRegister, response: Response, db: Session = Depends(ge
     )
 
 @router.post("/login", response_model=TokenResponse)
-def login(user_in: UserLogin, response: Response, db: Session = Depends(get_db)):
+def login(
+    request: Request,
+    user_in: UserLogin,
+    response: Response,
+    db: Session = Depends(get_db)
+):
     clean_identifier = user_in.email.strip().lower()
+    enforce_rate_limit(request, "login_ip", max_requests=30, window_seconds=60)
+    enforce_rate_limit(request, "login_ident", max_requests=10, window_seconds=60, extra_key=clean_identifier)
     # Support login via either email or username
     user = db.query(User).filter(
         (func.lower(User.email) == clean_identifier) | 
@@ -242,7 +280,7 @@ def login(user_in: UserLogin, response: Response, db: Session = Depends(get_db))
             detail="Your account has been deactivated."
         )
         
-    token = create_access_token(user.id)
+    token = create_access_token(user.id, token_version=user.token_version or 0)
     set_auth_cookie(response, token)
     
     return TokenResponse(
@@ -255,6 +293,7 @@ def login(user_in: UserLogin, response: Response, db: Session = Depends(get_db))
 @router.post("/change-password")
 def change_password(
     req: ChangePasswordRequest,
+    response: Response,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -271,8 +310,16 @@ def change_password(
         )
 
     current_user.hashed_password = get_password_hash(req.new_password)
+    current_user.token_version = (current_user.token_version or 0) + 1
     db.commit()
-    return {"message": "Password updated successfully."}
+
+    new_token = create_access_token(current_user.id, token_version=current_user.token_version)
+    set_auth_cookie(response, new_token)
+    return {
+        "message": "Password updated successfully.",
+        "access_token": new_token,
+        "token_type": "bearer",
+    }
 
 @router.post("/avatar")
 async def upload_avatar(
@@ -295,6 +342,11 @@ async def upload_avatar(
         )
         
     content = await file.read()
+    if not content:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded image file is empty."
+        )
     if len(content) > settings.MAX_UPLOAD_SIZE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -309,7 +361,10 @@ async def upload_avatar(
         )
         
     unique_filename = f"avatar_{current_user.id}_{uuid.uuid4().hex[:8]}{ext}"
-    target_path = os.path.join(settings.STORAGE_DIR, unique_filename)
+    try:
+        target_path = resolve_safe_storage_path(settings.STORAGE_DIR, unique_filename)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid upload filename.")
     
     with open(target_path, "wb") as f:
         f.write(content)
@@ -325,11 +380,14 @@ async def upload_avatar(
 
 @router.get("/avatar/{filename}")
 def get_avatar(filename: str):
-    clean_name = os.path.basename(filename)
-    target_path = os.path.join(settings.STORAGE_DIR, clean_name)
-    if not os.path.exists(target_path):
+    try:
+        target_path = resolve_safe_storage_path(settings.STORAGE_DIR, filename)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Avatar not found.")
+    if not os.path.isfile(target_path):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Avatar not found.")
     
+    clean_name = os.path.basename(target_path)
     _, ext = os.path.splitext(clean_name.lower())
     media_types = {
         ".jpg": "image/jpeg",
@@ -342,7 +400,11 @@ def get_avatar(filename: str):
     return FileResponse(
         target_path,
         media_type=media_type,
-        headers={"Cache-Control": "public, max-age=86400"}
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'inline; filename="{clean_name}"',
+        }
     )
 
 @router.delete("/me")
@@ -427,31 +489,108 @@ def update_profile(
     return UserResponse.model_validate(current_user)
 
 @router.post("/password-reset-request")
-def password_reset_request(request_data: PasswordResetRequest, db: Session = Depends(get_db)):
-    user = db.query(User).filter(func.lower(User.email) == request_data.email.lower()).first()
-    # Always return safe generic confirmation to prevent user enumeration
-    if not user:
-        return {"message": "If this email is registered, password reset instructions have been generated."}
-    
-    reset_token = create_access_token(f"reset:{user.id}", expires_delta=timedelta(minutes=15))
+def password_reset_request(
+    request: Request,
+    request_data: PasswordResetRequest,
+    db: Session = Depends(get_db)
+):
+    enforce_rate_limit(request, "pw_reset_req", max_requests=5, window_seconds=60)
+
+    if not (settings.PASSWORD_RESET_ENABLED and settings.is_email_delivery_configured):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Password recovery is currently disabled because secure email delivery is not configured.",
+        )
+
+    clean_email = request_data.email.strip().lower()
+    user = db.query(User).filter(func.lower(User.email) == clean_email, User.is_active == True).first()
+
+    if user:
+        now = utc_now()
+        # Invalidate any previously unused reset tokens for this user
+        db.query(PasswordResetToken).filter(
+            PasswordResetToken.user_id == user.id,
+            PasswordResetToken.used_at.is_(None),
+        ).update({"used_at": now})
+
+        raw_token = generate_reset_token()
+        token_record = PasswordResetToken(
+            user_id=user.id,
+            token_hash=hash_reset_token(raw_token),
+            expires_at=now + timedelta(minutes=15),
+        )
+        db.add(token_record)
+        db.commit()
+
+        try:
+            send_password_reset_email(user.email, raw_token)
+        except Exception:
+            # Never expose delivery failures or account existence to callers
+            pass
+
     return {
-        "message": "Password reset instructions generated.",
-        "dev_reset_token": reset_token
+        "message": "If an account with that email is registered, password reset instructions have been sent."
     }
 
 @router.post("/password-reset-confirm")
-def password_reset_confirm(confirm_data: PasswordResetConfirm, db: Session = Depends(get_db)):
-    payload = decode_access_token(confirm_data.token)
-    if not payload or not payload.get("sub", "").startswith("reset:"):
+def password_reset_confirm(
+    request: Request,
+    confirm_data: PasswordResetConfirm,
+    db: Session = Depends(get_db)
+):
+    enforce_rate_limit(request, "pw_reset_confirm", max_requests=5, window_seconds=60)
+
+    if not (settings.PASSWORD_RESET_ENABLED and settings.is_email_delivery_configured):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Password recovery is currently disabled because secure email delivery is not configured.",
+        )
+
+    raw_token = (confirm_data.token or "").strip()
+    if not raw_token:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid or expired password reset token."
         )
-    user_id = payload["sub"].replace("reset:", "")
-    user = db.query(User).filter(User.id == user_id).first()
+
+    token_digest = hash_reset_token(raw_token)
+    now = utc_now()
+
+    # Atomic single-use claim: only one concurrent request can transition used_at from NULL to now
+    claimed = (
+        db.query(PasswordResetToken)
+        .filter(
+            PasswordResetToken.token_hash == token_digest,
+            PasswordResetToken.used_at.is_(None),
+            PasswordResetToken.expires_at > now,
+        )
+        .update({"used_at": now}, synchronize_session=False)
+    )
+    if claimed != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired password reset token."
+        )
+
+    reset_record = (
+        db.query(PasswordResetToken)
+        .filter(PasswordResetToken.token_hash == token_digest)
+        .first()
+    )
+    if not reset_record:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired password reset token."
+        )
+
+    user = db.query(User).filter(User.id == reset_record.user_id, User.is_active == True).first()
     if not user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
-        
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired password reset token.")
+
     user.hashed_password = get_password_hash(confirm_data.new_password)
+    user.token_version = (user.token_version or 0) + 1
     db.commit()
     return {"message": "Password reset successfully. You can now log in with your new password."}

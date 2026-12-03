@@ -1,6 +1,7 @@
 from typing import List, Optional, Any, Dict
 from datetime import datetime
 from pydantic import BaseModel, EmailStr, Field, field_validator, ConfigDict
+from backend.app.core.upload_security import validate_safe_media_url
 
 # --- User Schemas ---
 class UserBase(BaseModel):
@@ -52,6 +53,11 @@ class UserUpdate(BaseModel):
     default_currency: Optional[str] = None
     avatar_url: Optional[str] = None
     upi_id: Optional[str] = None
+
+    @field_validator("avatar_url")
+    @classmethod
+    def check_avatar_url(cls, v: Optional[str]) -> Optional[str]:
+        return validate_safe_media_url(v)
 
 class UserResponse(BaseModel):
     id: str  # Permanent UID
@@ -516,6 +522,11 @@ class ChatMessageCreate(BaseModel):
     media_url: Optional[str] = None
     reply_to_id: Optional[str] = None
 
+    @field_validator("media_url")
+    @classmethod
+    def check_chat_media_url(cls, v: Optional[str]) -> Optional[str]:
+        return validate_safe_media_url(v)
+
 class ChatSenderInfo(BaseModel):
     id: str
     display_name: str
@@ -569,6 +580,17 @@ class SocialPostCreate(BaseModel):
     trip_id: Optional[str] = None
     privacy: str = Field(default="FRIENDS", pattern="^(PUBLIC|FRIENDS|PRIVATE)$")
     media_urls: List[str] = Field(default_factory=list, max_length=10)
+
+    @field_validator("media_urls")
+    @classmethod
+    def check_social_media_urls(cls, urls: List[str]) -> List[str]:
+        cleaned: List[str] = []
+        for u in urls:
+            valid = validate_safe_media_url(u)
+            if valid is None:
+                raise ValueError("Media URLs cannot be blank.")
+            cleaned.append(valid)
+        return cleaned
 
 class SocialPostUpdate(BaseModel):
     caption: Optional[str] = Field(default=None, max_length=2000)

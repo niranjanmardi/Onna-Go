@@ -31,6 +31,12 @@ def test_chat_direct_conversation_and_messaging():
     h1 = {"Authorization": f"Bearer {t1}"}
     h2 = {"Authorization": f"Bearer {t2}"}
 
+    # Establish accepted friendship first (direct chat requires friendship)
+    freq = client.post("/api/v1/friends/request", json={"friend_id": u2["id"]}, headers=h1)
+    assert freq.status_code == 201, freq.text
+    facc = client.post(f"/api/v1/friends/requests/{freq.json()['id']}/accept", headers=h2)
+    assert facc.status_code == 200, facc.text
+
     # 1. Start direct conversation
     res = client.post("/api/v1/chat/conversations/direct", json={"friend_id": u2["id"]}, headers=h1)
     assert res.status_code == 200, res.text

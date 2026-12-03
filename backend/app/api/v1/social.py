@@ -1,18 +1,22 @@
 from typing import List, Optional
-from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, or_, and_
 
 from backend.app.core.database import get_db
+from backend.app.core.permissions import (
+    can_view_social_post,
+    get_accepted_friend_ids,
+    get_blocked_user_ids,
+    is_trip_member_or_creator,
+    require_post_view_access,
+)
 from backend.app.models.models import (
     User,
     SocialPost,
     PostMedia,
     PostLike,
     PostComment,
-    Friendship,
-    UserBlock,
     Trip,
     TripMember,
     utc_now,
@@ -79,20 +83,7 @@ def get_social_feed(
     Only displays shared travel memories, photography, locations, and captions.
     """
     if trip_id:
-        # Check membership
-        is_member = (
-            db.query(TripMember)
-            .filter(TripMember.trip_id == trip_id, TripMember.user_id == current_user.id)
-            .first()
-            is not None
-        )
-        is_creator = (
-            db.query(Trip)
-            .filter(Trip.id == trip_id, Trip.created_by_id == current_user.id)
-            .first()
-            is not None
-        )
-        if not (is_member or is_creator):
+        if not is_trip_member_or_creator(trip_id, current_user.id, db):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You must be an authorized member of this trip to view its memories."
@@ -104,35 +95,20 @@ def get_social_feed(
             .limit(limit)
             .all()
         )
-        return [format_post_response(p, current_user.id, db) for p in posts]
+        visible_posts = [p for p in posts if can_view_social_post(p, current_user.id, db)]
+        return [format_post_response(p, current_user.id, db) for p in visible_posts]
 
-    # Get friend IDs (bidirectional accepted friendships)
-    friendships = db.query(Friendship).filter(
-        or_(
-            Friendship.user_id == current_user.id,
-            Friendship.friend_id == current_user.id
-        ),
-        Friendship.status == "ACCEPTED"
-    ).all()
+    blocked_ids = get_blocked_user_ids(current_user.id, db)
     friend_ids = [
-        f.friend_id if f.user_id == current_user.id else f.user_id
-        for f in friendships
+        fid for fid in get_accepted_friend_ids(current_user.id, db)
+        if fid not in blocked_ids
     ]
-
-    # Exclude blocked users (neither can see each other's friends-only posts)
-    blocked_records = db.query(UserBlock).filter(
-        or_(
-            UserBlock.blocker_id == current_user.id,
-            UserBlock.blocked_id == current_user.id
-        )
-    ).all()
-    blocked_ids = {b.blocked_id if b.blocker_id == current_user.id else b.blocker_id for b in blocked_records}
-    if blocked_ids:
-        friend_ids = [fid for fid in friend_ids if fid not in blocked_ids]
 
     if user_id:
         if user_id == current_user.id:
             query = db.query(SocialPost).filter(SocialPost.user_id == current_user.id)
+        elif user_id in blocked_ids:
+            return []
         elif user_id in friend_ids:
             query = db.query(SocialPost).filter(
                 SocialPost.user_id == user_id,
@@ -146,16 +122,24 @@ def get_social_feed(
         posts = query.order_by(desc(SocialPost.created_at)).limit(limit).all()
         return [format_post_response(p, current_user.id, db) for p in posts]
 
-    # Combined Feed: Own posts + friends' visible posts + public posts
+    # Combined Feed: Own posts + friends' visible posts + non-blocked public posts
+    public_clause = (
+        and_(SocialPost.privacy == "PUBLIC", SocialPost.user_id.notin_(list(blocked_ids)))
+        if blocked_ids
+        else (SocialPost.privacy == "PUBLIC")
+    )
+    visibility_clauses = [
+        SocialPost.user_id == current_user.id,
+        public_clause,
+    ]
+    if friend_ids:
+        visibility_clauses.append(
+            and_(SocialPost.user_id.in_(friend_ids), SocialPost.privacy.in_(["PUBLIC", "FRIENDS"]))
+        )
+
     posts = (
         db.query(SocialPost)
-        .filter(
-            or_(
-                SocialPost.user_id == current_user.id,
-                and_(SocialPost.user_id.in_(friend_ids), SocialPost.privacy.in_(["PUBLIC", "FRIENDS"])),
-                SocialPost.privacy == "PUBLIC",
-            )
-        )
+        .filter(or_(*visibility_clauses))
         .order_by(desc(SocialPost.created_at))
         .limit(limit)
         .all()
@@ -171,21 +155,9 @@ def get_trip_memories(
     db: Session = Depends(get_db),
 ):
     """
-    Get all private memories/posts for an authorized trip.
+    Get all authorized memories/posts for a trip, respecting PRIVATE and block rules.
     """
-    is_member = (
-        db.query(TripMember)
-        .filter(TripMember.trip_id == trip_id, TripMember.user_id == current_user.id)
-        .first()
-        is not None
-    )
-    is_creator = (
-        db.query(Trip)
-        .filter(Trip.id == trip_id, Trip.created_by_id == current_user.id)
-        .first()
-        is not None
-    )
-    if not (is_member or is_creator):
+    if not is_trip_member_or_creator(trip_id, current_user.id, db):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You must be an authorized member of this trip to view its memories."
@@ -198,7 +170,8 @@ def get_trip_memories(
         .limit(limit)
         .all()
     )
-    return [format_post_response(p, current_user.id, db) for p in posts]
+    visible_posts = [p for p in posts if can_view_social_post(p, current_user.id, db)]
+    return [format_post_response(p, current_user.id, db) for p in visible_posts]
 
 @router.post("/posts", response_model=SocialPostResponse)
 def create_social_post(
@@ -324,13 +297,14 @@ def toggle_post_like(
     db: Session = Depends(get_db),
 ):
     """
-    Toggle like on a social post.
+    Toggle like on a social post after verifying visibility authorization.
     """
     post = db.query(SocialPost).filter(SocialPost.id == post_id).first()
     if not post:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Post not found."
         )
+    require_post_view_access(post, current_user.id, db)
 
     existing = (
         db.query(PostLike)
@@ -358,8 +332,15 @@ def get_post_comments(
     db: Session = Depends(get_db),
 ):
     """
-    Get comments for a post.
+    Get comments for a post after verifying visibility authorization.
     """
+    post = db.query(SocialPost).filter(SocialPost.id == post_id).first()
+    if not post:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Post not found."
+        )
+    require_post_view_access(post, current_user.id, db)
+
     comments = (
         db.query(PostComment)
         .filter(PostComment.post_id == post_id)
@@ -392,19 +373,26 @@ def add_post_comment(
     db: Session = Depends(get_db),
 ):
     """
-    Add a comment to a post.
+    Add a comment to a post after verifying visibility authorization.
     """
     post = db.query(SocialPost).filter(SocialPost.id == post_id).first()
     if not post:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Post not found."
         )
+    require_post_view_access(post, current_user.id, db)
+
+    clean_comment = req.content.strip()
+    if not clean_comment:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Comment cannot be blank."
+        )
 
     now = utc_now()
     comment = PostComment(
         post_id=post_id,
         user_id=current_user.id,
-        comment_text=req.content.strip(),
+        comment_text=clean_comment,
         created_at=now,
         updated_at=now,
     )

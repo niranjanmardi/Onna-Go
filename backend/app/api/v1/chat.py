@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import or_, and_, desc
 
 from backend.app.core.database import get_db
+from backend.app.core.permissions import is_blocked_between, verify_direct_chat_authorized
 from backend.app.models.models import (
     User,
     Conversation,
@@ -25,6 +26,30 @@ from backend.app.schemas.schemas import (
 from backend.app.api.v1.deps import get_current_user
 
 router = APIRouter(prefix="/chat", tags=["Chat & Conversations"])
+
+
+def _require_direct_chat_access(conv: Conversation, current_user_id: str, db: Session) -> None:
+    """Enforce bidirectional friendship and block rules on direct conversations."""
+    if conv.type != "DIRECT":
+        return
+
+    other_member = (
+        db.query(ConversationMember)
+        .filter(
+            ConversationMember.conversation_id == conv.id,
+            ConversationMember.user_id != current_user_id,
+        )
+        .first()
+    )
+    if not other_member:
+        return
+
+    allowed, reason = verify_direct_chat_authorized(current_user_id, other_member.user_id, db)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=reason,
+        )
 
 @router.get("/conversations", response_model=List[ConversationResponse])
 def get_user_conversations(
@@ -77,6 +102,8 @@ def get_user_conversations(
                 .first()
             )
             if other_m:
+                if is_blocked_between(current_user.id, other_m.user_id, db):
+                    continue
                 other_user = db.query(User).filter(User.id == other_m.user_id).first()
                 if other_user:
                     other_member_info = ChatSenderInfo(
@@ -150,6 +177,12 @@ def get_or_create_direct_conversation(
     if not friend:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="User not found."
+        )
+
+    allowed, reason = verify_direct_chat_authorized(current_user.id, friend.id, db)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=reason
         )
 
     # Check existing direct conversation between these two users
@@ -389,6 +422,8 @@ def get_conversation_messages(
             detail="You are not a member of this conversation.",
         )
 
+    _require_direct_chat_access(conv, current_user.id, db)
+
     messages = (
         db.query(ChatMessage)
         .filter(ChatMessage.conversation_id == conversation_id, ChatMessage.is_deleted == False)
@@ -484,6 +519,8 @@ def send_chat_message(
             detail="You are not a member of this conversation.",
         )
 
+    _require_direct_chat_access(conv, current_user.id, db)
+
     now = utc_now()
     msg = ChatMessage(
         conversation_id=conversation_id,
@@ -555,6 +592,14 @@ def mark_conversation_read(
         )
         .first()
     )
+    if not member and not conv.trip_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not a member of this conversation.",
+        )
+
+    _require_direct_chat_access(conv, current_user.id, db)
+
     if member:
         member.last_read_at = utc_now()
         db.commit()

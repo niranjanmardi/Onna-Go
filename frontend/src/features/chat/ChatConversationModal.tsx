@@ -39,6 +39,77 @@ export interface ChatConversationModalProps {
   pollIntervalMs?: number;
 }
 
+interface FullScreenButtonProps {
+  dest: string;
+  onBeforeNavigate: () => void;
+}
+
+const RouterFullScreenButton: React.FC<FullScreenButtonProps> = ({ dest, onBeforeNavigate }) => {
+  const navigate = useNavigate();
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        onBeforeNavigate();
+        navigate(dest);
+      }}
+      title="Open full-screen messages"
+      className="ml-auto p-1.5 rounded-xl hover:bg-white/15 text-white/70 hover:text-white transition-all cursor-pointer flex items-center gap-1 text-xs"
+    >
+      <span className="hidden sm:inline text-[11px] font-medium">Full Screen</span>
+      <ExternalLink className="w-3.5 h-3.5" />
+    </button>
+  );
+};
+
+const FallbackFullScreenButton: React.FC<FullScreenButtonProps> = ({ dest, onBeforeNavigate }) => (
+  <button
+    type="button"
+    onClick={() => {
+      onBeforeNavigate();
+      if (typeof window !== 'undefined') {
+        window.location.href = dest;
+      }
+    }}
+    title="Open full-screen messages"
+    className="ml-auto p-1.5 rounded-xl hover:bg-white/15 text-white/70 hover:text-white transition-all cursor-pointer flex items-center gap-1 text-xs"
+  >
+    <span className="hidden sm:inline text-[11px] font-medium">Full Screen</span>
+    <ExternalLink className="w-3.5 h-3.5" />
+  </button>
+);
+
+class RouterButtonBoundary extends React.Component<
+  FullScreenButtonProps,
+  { hasRouterError: boolean }
+> {
+  constructor(props: FullScreenButtonProps) {
+    super(props);
+    this.state = { hasRouterError: false };
+  }
+
+  static getDerivedStateFromError(): { hasRouterError: boolean } {
+    return { hasRouterError: true };
+  }
+
+  override render() {
+    if (this.state.hasRouterError) {
+      return (
+        <FallbackFullScreenButton
+          dest={this.props.dest}
+          onBeforeNavigate={this.props.onBeforeNavigate}
+        />
+      );
+    }
+    return (
+      <RouterFullScreenButton
+        dest={this.props.dest}
+        onBeforeNavigate={this.props.onBeforeNavigate}
+      />
+    );
+  }
+}
+
 export const ChatConversationModal: React.FC<ChatConversationModalProps> = ({
   isOpen,
   onClose,
@@ -52,12 +123,6 @@ export const ChatConversationModal: React.FC<ChatConversationModalProps> = ({
   pollIntervalMs = 3500,
 }) => {
   const { user } = useAuth();
-  let navigate: ReturnType<typeof useNavigate> | null = null;
-  try {
-    navigate = useNavigate();
-  } catch {
-    // May be rendered in an isolated test environment without a Router
-  }
   const [activeConvId, setActiveConvId] = useState<string | null>(initialConvId || null);
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -307,29 +372,16 @@ export const ChatConversationModal: React.FC<ChatConversationModalProps> = ({
               )}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              const dest = tripId
-                ? `/messages?tripId=${tripId}`
-                : friend
-                ? `/messages?friendId=${friend.id}`
-                : activeConvId
-                ? `/messages/${activeConvId}`
-                : '/messages';
-              if (navigate) {
-                navigate(dest);
-              } else if (typeof window !== 'undefined') {
-                window.location.href = dest;
-              }
-            }}
-            title="Open full-screen messages"
-            className="ml-auto p-1.5 rounded-xl hover:bg-white/15 text-white/70 hover:text-white transition-all cursor-pointer flex items-center gap-1 text-xs"
-          >
-            <span className="hidden sm:inline text-[11px] font-medium">Full Screen</span>
-            <ExternalLink className="w-3.5 h-3.5" />
-          </button>
+          {(() => {
+            const dest = tripId
+              ? `/messages?tripId=${tripId}`
+              : friend
+              ? `/messages?friendId=${friend.id}`
+              : activeConvId
+              ? `/messages/${activeConvId}`
+              : '/messages';
+            return <RouterButtonBoundary dest={dest} onBeforeNavigate={onClose} />;
+          })()}
         </div>
       }
       maxWidth="md"

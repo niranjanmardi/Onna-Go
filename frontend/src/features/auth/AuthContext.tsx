@@ -231,10 +231,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const changePassword = async (currentPassword: string, newPassword: string) => {
-    await api.post('/auth/change-password', {
+    const res = await api.post<{ message: string; access_token?: string }>('/auth/change-password', {
       current_password: currentPassword,
       new_password: newPassword,
     });
+    if (res?.access_token) {
+      localStorage.setItem('onnago_token', res.access_token);
+    }
   };
 
   const uploadAvatar = async (file: File): Promise<string> => {

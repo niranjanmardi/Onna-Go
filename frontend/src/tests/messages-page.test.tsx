@@ -84,20 +84,23 @@ vi.mock('../lib/sounds', () => ({
 }));
 
 describe('Instagram-Inspired Messages Page & ActiveConversationView', () => {
+  const recentTimestamp = (minutesAgo: number) =>
+    new Date(Date.now() - minutesAgo * 60 * 1000).toISOString();
+
   const mockConversations = [
     {
       id: 'conv_direct_1',
       type: 'DIRECT' as const,
       title: 'Praveen Kumar',
       last_message_preview: 'Let us ride via Charmadi Ghat tomorrow!',
-      last_message_at: '2026-11-11T08:00:00Z',
+      last_message_at: recentTimestamp(5),
       unread_count: 2,
       other_member: {
         id: 'usr_praveen_456',
         display_name: 'Praveen Kumar',
         avatar_url: null,
       },
-      created_at: '2026-11-10T10:00:00Z',
+      created_at: recentTimestamp(1440),
     },
     {
       id: 'conv_trip_2',
@@ -105,10 +108,10 @@ describe('Instagram-Inspired Messages Page & ActiveConversationView', () => {
       trip_id: 'trip_coorg_789',
       title: 'Coorg Coffee Ride',
       last_message_preview: 'Homestay booking confirmed for 4 riders',
-      last_message_at: '2026-11-11T07:30:00Z',
+      last_message_at: recentTimestamp(30),
       unread_count: 0,
       other_member: null,
-      created_at: '2026-11-09T08:00:00Z',
+      created_at: recentTimestamp(2880),
     },
   ];
 
@@ -124,7 +127,7 @@ describe('Instagram-Inspired Messages Page & ActiveConversationView', () => {
       },
       message_type: 'TEXT',
       content: 'Hey Niranjan, is the route finalized?',
-      created_at: '2026-11-11T07:55:00Z',
+      created_at: recentTimestamp(10),
     },
     {
       id: 'msg_2',
@@ -137,7 +140,7 @@ describe('Instagram-Inspired Messages Page & ActiveConversationView', () => {
       },
       message_type: 'TEXT',
       content: 'Yes! Let us ride via Charmadi Ghat tomorrow!',
-      created_at: '2026-11-11T08:00:00Z',
+      created_at: recentTimestamp(5),
     },
   ];
 
